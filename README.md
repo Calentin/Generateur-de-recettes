@@ -10,6 +10,8 @@
 
 Génère des recettes de cuisine à partir des ingrédients disponibles, en s'appuyant sur GPT (texte + images).
 
+Démo en ligne : temporairement indisponible
+
 ### Fonctionnalités
 - Ajoutez vos ingrédients, l'IA propose des recettes.
 - Réponse de l'IA en JSON strict, puis affichée sous forme de recette.
@@ -60,6 +62,8 @@ Pour protéger votre clé OpenAI d'un usage abusif une fois l'app publique, `app
 ### English
 
 Generates cooking recipes from your available ingredients, powered by GPT (text + images).
+
+Live demo : temporarily unavailable
 
 ## Features
 - Add your ingredients, the AI suggests recipes.
