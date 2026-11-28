@@ -19,10 +19,9 @@ export const ingredients = pgTable('ingredients', {
     createdAt: timestamp('created_at').defaultNow(),
 })
 
-// Journal des appels à /api/chat, utilisé pour limiter la consommation de l'API OpenAI
-// (limite par IP + limite globale quotidienne) quand l'app est déployée publiquement.
 export const chatRequests = pgTable('chat_requests', {
     id: uuid('id').primaryKey().defaultRandom(),
     ip: text('ip').notNull(),
+    deviceId: text('device_id').notNull().default(''),
     createdAt: timestamp('created_at').defaultNow().notNull(),
 })

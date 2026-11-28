@@ -1,51 +1,97 @@
-import { streamText, convertToModelMessages } from "ai";
+import { streamText } from "ai";
 import { openai } from "@ai-sdk/openai";
 import OpenAI from "openai";
+import type { NextRequest } from "next/server";
 import { chatRequests, ingredients, recipes } from "@/lib/schema";
 import { db } from "@/lib/db";
-import { and, eq, gte, sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import type { Recipe } from "@/types/recipe";
+import { DEVICE_COOKIE, isValidDeviceId } from "@/lib/device";
 
-// Protège la clé OpenAI d'un usage abusif une fois l'app déployée publiquement.
 const IP_LIMIT_PER_DAY = 3;
+const DEVICE_LIMIT_PER_DAY = 3;
 const GLOBAL_LIMIT_PER_DAY = 30;
+const COOLDOWN_SECONDS = 60;
+const RATE_LIMIT_LOCK_KEY = 834_271;
 
-function getClientIp(request: Request): string {
-  const forwarded = request.headers.get("x-forwarded-for");
-  return forwarded?.split(",")[0]?.trim() || "unknown";
+function ipv6Prefix(ip: string): string {
+  const [head, tail = ""] = ip.split("::");
+  const h = head ? head.split(":") : [];
+  const t = tail ? tail.split(":") : [];
+  const groups = ip.includes("::")
+    ? [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill("0"), ...t]
+    : h;
+  return groups
+    .slice(0, 4)
+    .map((g) => (parseInt(g, 16) || 0).toString(16))
+    .join(":") + "::/64";
 }
 
-async function countRequestsSince(since: Date, ip?: string): Promise<number> {
-  const conditions = ip ? and(eq(chatRequests.ip, ip), gte(chatRequests.createdAt, since)) : gte(chatRequests.createdAt, since);
-  const [row] = await db
-    .select({ count: sql<number>`count(*)::int` })
-    .from(chatRequests)
-    .where(conditions);
-  return row?.count ?? 0;
+function getClientIp(request: NextRequest): string {
+  const raw =
+    request.headers.get("x-real-ip") ??
+    request.headers.get("x-forwarded-for")?.split(",")[0];
+  const ip = raw?.trim().toLowerCase();
+  if (!ip) return "unknown";
+  const mapped = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+  if (mapped) return mapped[1];
+  return ip.includes(":") ? ipv6Prefix(ip) : ip;
 }
 
-export async function POST(request: Request) {
-  const { messages } = await request.json();
-  const ip = getClientIp(request);
-  const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
+type Verdict = { status: number; message: string } | null;
 
-  const globalCount = await countRequestsSince(since);
-  if (globalCount >= GLOBAL_LIMIT_PER_DAY) {
-    return new Response(
-      "La limite quotidienne de génération de recettes a été atteinte pour l'ensemble des visiteurs. Réessayez demain.",
-      { status: 429 }
-    );
+async function reserveSlot(ip: string, deviceId: string): Promise<Verdict> {
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(${sql.raw(String(RATE_LIMIT_LOCK_KEY))})`);
+
+    const [counts] = await tx
+      .select({
+        global: sql<number>`count(*)::int`,
+        ip: sql<number>`count(*) filter (where ${chatRequests.ip} = ${ip})::int`,
+        device: sql<number>`count(*) filter (where ${chatRequests.deviceId} = ${deviceId})::int`,
+        recent: sql<number>`count(*) filter (
+          where (${chatRequests.ip} = ${ip} or ${chatRequests.deviceId} = ${deviceId})
+          and ${chatRequests.createdAt} > now() - make_interval(secs => ${COOLDOWN_SECONDS})
+        )::int`,
+      })
+      .from(chatRequests)
+      .where(sql`${chatRequests.createdAt} > now() - interval '24 hours'`);
+
+    if (counts.global >= GLOBAL_LIMIT_PER_DAY) {
+      return {
+        status: 429,
+        message:
+          "La limite quotidienne de génération de recettes a été atteinte pour l'ensemble des visiteurs. Réessayez demain.",
+      };
+    }
+    if (counts.ip >= IP_LIMIT_PER_DAY || counts.device >= DEVICE_LIMIT_PER_DAY) {
+      return {
+        status: 429,
+        message: "Vous avez atteint la limite de génération de recettes pour aujourd'hui. Réessayez demain.",
+      };
+    }
+    if (counts.recent > 0) {
+      return {
+        status: 429,
+        message: `Merci de patienter ${COOLDOWN_SECONDS} secondes entre deux générations.`,
+      };
+    }
+
+    await tx.insert(chatRequests).values({ ip, deviceId });
+    return null;
+  });
+}
+
+export async function POST(request: NextRequest) {
+  const deviceId = request.cookies.get(DEVICE_COOKIE)?.value;
+  if (!isValidDeviceId(deviceId)) {
+    return new Response("Session invalide. Rechargez la page puis réessayez.", { status: 403 });
   }
 
-  const ipCount = await countRequestsSince(since, ip);
-  if (ipCount >= IP_LIMIT_PER_DAY) {
-    return new Response(
-      "Vous avez atteint la limite de génération de recettes pour aujourd'hui. Réessayez demain.",
-      { status: 429 }
-    );
+  const verdict = await reserveSlot(getClientIp(request), deviceId);
+  if (verdict) {
+    return new Response(verdict.message, { status: verdict.status });
   }
-
-  await db.insert(chatRequests).values({ ip });
 
   const allIngredients = await db.select().from(ingredients).limit(100);
   const ingredientList = allIngredients
@@ -54,6 +100,7 @@ export async function POST(request: Request) {
 
   const result = streamText({
     model: openai("gpt-4.1-mini"),
+    maxOutputTokens: 4000,
     system: `Tu es un chef cuisinier étoilé qui rédige des recettes précises, savoureuses et détaillées.
 
 Ingrédients disponibles :
@@ -89,33 +136,23 @@ Règles strictes :
 - Description évocatrice, pas générique
 - JSON valide uniquement, rien d'autre`,
 
-    messages: await convertToModelMessages(messages),
+    prompt: "Génère les 3 recettes avec les ingrédients disponibles.",
 
     onFinish: async ({ text }) => {
       try {
         const clean = text.replace(/```json|```/g, "").trim();
         const raw = JSON.parse(clean);
 
-        // Ce que l'IA retourne : Recipe sans les champs serveur (id, image, imageStatus).
         type RecipeInput = Omit<Recipe, "id" | "image" | "imageStatus">;
 
-        // Le modèle GPT peut répondre dans deux formats différents selon son humeur :
-        //   Format A : { "recipes": [ {...}, {...} ] }  → objet avec clé "recipes"
-        //   Format B : [ {...}, {...} ]                 → tableau direct
-        //
-        // On normalise les deux cas pour toujours obtenir un tableau propre dans recipeList.
-        // Le (() => { throw ... })() est une fonction anonyme appelée immédiatement :
-        // seul moyen de throw à l'intérieur d'un ternaire (qui attend une expression).
-        const recipeList: RecipeInput[] = Array.isArray(raw) //Est-ce que raw est un tableau ?
-          ? raw //Oui → c'est le format B, on prend raw directement
-          : Array.isArray(raw.recipes) //Non → est-ce que raw.recipes est un tableau ?
-          ? raw.recipes //Oui → c'est le format A, on prend raw.recipes
+        const recipeList: RecipeInput[] = Array.isArray(raw)
+          ? raw
+          : Array.isArray(raw.recipes)
+          ? raw.recipes
           : (() => { throw new Error(`Format inattendu : ${JSON.stringify(raw).slice(0, 200)}`); })();
 
-        // Insère toutes les recettes immédiatement avec imageStatus "loading"
-        // puis génère les images en arrière-plan sans bloquer la réponse streaming.
         const insertedRows = await Promise.all(
-          recipeList.map((recipe) =>
+          recipeList.slice(0, 3).map((recipe) =>
             db
               .insert(recipes)
               .values({
@@ -130,9 +167,6 @@ Règles strictes :
           )
         );
 
-        // Génération d'image en parallèle pour chaque recette (fire-and-forget).
-        // On utilise le client openai directement : le SDK AI ne supporte plus
-        // les paramètres de l'ancienne API OpenAI (response_format supprimé).
         const openaiClient = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 
         insertedRows.forEach((rows, index) => {
