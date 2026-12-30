@@ -6,26 +6,34 @@ import RecipeGrid from "@/components/RecipeGrid";
 import RecipeDetail from "@/components/RecipeDetail";
 import { Ingredient } from "@/types/ingredient";
 import { Recipe } from "@/types/recipe";
-import { useEffect, useRef, useState } from "react";
-import { DefaultChatTransport } from "ai";
-import { useChat } from "@ai-sdk/react";
+import { recipesResponseSchema } from "@/lib/recipeSchema";
+import { useEffect, useState } from "react";
+import { experimental_useObject as useObject } from "@ai-sdk/react";
 
 export default function Page() {
   const [ingredients, setIngredients] = useState<Ingredient[]>([]);
   const [recipe, setRecipe] = useState<Recipe[]>([]);
   const [selectedRecipe, setSelectedRecipe] = useState<Recipe | null>(null);
 
-  // useRef permet de créer le transport une seule fois et de garder une référence stable en mémoire
-  // Sans useRef, un nouvel objet DefaultChatTransport serait recrée à chaque render ce qui pourrait réinitialiser useChat
-  const transportRef = useRef(new DefaultChatTransport({api: "/api/chat"}));
   const [limitMessage, setLimitMessage] = useState<string | null>(null);
+  // Vrai entre la fin du flux et l'arrivée des recettes enregistrées :
+  // évite que les cartes provisoires disparaissent avant que les vraies soient chargées.
+  const [isReloading, setIsReloading] = useState(false);
 
-  const {sendMessage, status} = useChat({
-    transport: transportRef.current,
+  // useObject lit le flux JSON renvoyé par /api/chat et le reconstruit en objet au fur et à mesure.
+  // `object` contient la réponse PARTIELLE : elle se remplit pendant que le modèle écrit.
+  const { object, submit, isLoading } = useObject({
+    api: "/api/chat",
+    schema: recipesResponseSchema,
+    // Erreurs HTTP (ex : limite quotidienne 429) : le message du serveur est affiché.
     onError: (error) => setLimitMessage(error.message),
-  })
-
-  const isLoading = status === "streaming" || status === "submitted";
+    // Génération terminée : le serveur a enregistré les recettes, on recharge la liste depuis la base.
+    onFinish: async () => {
+      setIsReloading(true);
+      await fetchRecipe();
+      setIsReloading(false);
+    },
+  });
 
   async function fetchRecipe(){
     try{
@@ -56,10 +64,6 @@ export default function Page() {
   },[])
 
   useEffect(() => {
-    if (status === "ready") fetchRecipe();
-  }, [status])
-
-  useEffect(() => {
     const hasLoading = recipe.some((r) => r.imageStatus === "loading");
     if (!hasLoading) return;
     const id = setInterval(fetchRecipe, 3000);
@@ -76,7 +80,13 @@ export default function Page() {
         headers: {"Content-type": "application/json"},
         body: JSON.stringify(ingredient),
       })
-      if(!res.ok) throw new Error("Error adding ingredient");
+      if(!res.ok) {
+        // Message du serveur (ex : "Nom trop long", "30 ingrédients maximum")
+        const { error } = await res.json().catch(() => ({ error: "Impossible d'ajouter l'ingrédient" }));
+        setLimitMessage(error);
+        return;
+      }
+      setLimitMessage(null);
       const saved: Ingredient = await res.json();
       setIngredients((prev) => [...prev, saved]);
     } catch (error) {
@@ -108,12 +118,8 @@ export default function Page() {
 
   function handleGenerate() {
     setLimitMessage(null);
-    const list = ingredients
-      .map((i) => `${i.name}${i.quantity ? ` (${i.quantity})` : ""}`)
-      .join(", ");
-    sendMessage({
-      text: `Génère-moi des recettes avec ces ingrédients : ${list}. Réponds uniquement avec un tableau JSON valide de recettes au format Recipe[].`,
-    });
+    // Le corps est vide : le serveur relit lui-même les ingrédients en base.
+    submit({});
   }
 
   function handleSelect(recipe: Recipe){
@@ -176,7 +182,13 @@ export default function Page() {
             )}
           </div>
 
-          <RecipeGrid recipes={recipe} onSelect={handleSelect} onDelete={handleDeleteRecettes} />
+          <RecipeGrid
+            recipes={recipe}
+            // Pendant la génération : les recettes en cours d'écriture, à la suite des autres
+            streamingRecipes={isLoading || isReloading ? object?.recipes : undefined}
+            onSelect={handleSelect}
+            onDelete={handleDeleteRecettes}
+          />
         </div>
       </main>
 

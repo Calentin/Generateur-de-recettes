@@ -30,6 +30,7 @@ export default function IngredientInput({ onAdd }: Props) {
   return (
     <div className="flex items-end gap-3">
       <input
+        maxLength={50}
         type="text"
         value={name}
         onChange={(e) => setName(e.target.value)}
@@ -38,6 +39,7 @@ export default function IngredientInput({ onAdd }: Props) {
         className="flex-1 pb-2 border-b border-white/15 focus:border-white/50 outline-none text-sm text-white placeholder-white/25 bg-transparent transition-colors duration-150"
       />
       <input
+        maxLength={30}
         type="text"
         value={quantity}
         onChange={(e) => setQuantity(e.target.value)}
